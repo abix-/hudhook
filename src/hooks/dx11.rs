@@ -23,8 +23,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGISwapChain, DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_EFFECT_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGISwapChain, IDXGISwapChain1, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS,
+    DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_EFFECT_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 
 use super::DummyHwnd;
@@ -44,9 +44,19 @@ type DXGISwapChainResizeBuffersType = unsafe extern "system" fn(
     flags: u32,
 ) -> HRESULT;
 
+// IDXGISwapChain1::Present1 (DXGI 1.2+). Used by SDL3's D3D11 path and
+// many modern games that opt into dirty-rect / scroll-rect presentation.
+type DXGISwapChain1Present1Type = unsafe extern "system" fn(
+    this: IDXGISwapChain1,
+    sync_interval: u32,
+    flags: u32,
+    present_parameters: *const DXGI_PRESENT_PARAMETERS,
+) -> HRESULT;
+
 struct Trampolines {
     dxgi_swap_chain_present: DXGISwapChainPresentType,
     dxgi_swap_chain_resize_buffers: DXGISwapChainResizeBuffersType,
+    dxgi_swap_chain1_present1: Option<DXGISwapChain1Present1Type>,
 }
 
 static mut TRAMPOLINES: OnceLock<Trampolines> = OnceLock::new();
@@ -118,6 +128,34 @@ unsafe extern "system" fn dxgi_swap_chain_present_impl(
     result
 }
 
+unsafe extern "system" fn dxgi_swap_chain1_present1_impl(
+    swap_chain: IDXGISwapChain1,
+    sync_interval: u32,
+    flags: u32,
+    present_parameters: *const DXGI_PRESENT_PARAMETERS,
+) -> HRESULT {
+    let _hook_ejection_guard = HOOK_EJECTION_BARRIER.acquire_ejection_guard();
+
+    let Trampolines { dxgi_swap_chain1_present1, .. } =
+        TRAMPOLINES.get().expect("DirectX 11 trampolines uninitialized");
+    let trampoline = dxgi_swap_chain1_present1
+        .expect("Present1 trampoline missing despite being hooked");
+
+    // IDXGISwapChain1 inherits from IDXGISwapChain; cast for the shared
+    // render() helper.
+    let base: IDXGISwapChain = swap_chain.cast().expect("Present1 swap chain has IDXGISwapChain");
+    if let Err(e) = render(&base) {
+        error!("Render error (Present1): {e:?}");
+    }
+
+    trace!("Call IDXGISwapChain1::Present1 trampoline");
+    let result = trampoline(swap_chain, sync_interval, flags, present_parameters);
+    if EJECT_REQUESTED.load(Ordering::SeqCst) {
+        perform_eject();
+    }
+    result
+}
+
 unsafe extern "system" fn dxgi_swap_chain_resize_buffers_impl(
     swap_chain: IDXGISwapChain,
     buffer_count: u32,
@@ -146,7 +184,11 @@ unsafe extern "system" fn dxgi_swap_chain_resize_buffers_impl(
     result
 }
 
-fn get_target_addrs() -> (DXGISwapChainPresentType, DXGISwapChainResizeBuffersType) {
+fn get_target_addrs() -> (
+    DXGISwapChainPresentType,
+    DXGISwapChainResizeBuffersType,
+    Option<DXGISwapChain1Present1Type>,
+) {
     let mut p_device: Option<ID3D11Device> = None;
     let mut p_context: Option<ID3D11DeviceContext> = None;
     let mut p_swap_chain: Option<IDXGISwapChain> = None;
@@ -198,11 +240,23 @@ fn get_target_addrs() -> (DXGISwapChainPresentType, DXGISwapChainResizeBuffersTy
         )
     };
 
-    (present_ptr, resize_buffers_ptr)
+    // IDXGISwapChain1::Present1 lives on the IDXGISwapChain1 vtable; query
+    // for it from the dummy swap chain. If the runtime is too old (pre
+    // Windows 7 platform-update / pre DXGI 1.2) we silently skip.
+    let present1_ptr: Option<DXGISwapChain1Present1Type> = swap_chain
+        .cast::<IDXGISwapChain1>()
+        .ok()
+        .map(|sc1| unsafe {
+            mem::transmute::<*const c_void, DXGISwapChain1Present1Type>(
+                sc1.vtable().Present1 as *const c_void,
+            )
+        });
+
+    (present_ptr, resize_buffers_ptr, present1_ptr)
 }
 
 /// Hooks for DirectX 11.
-pub struct ImguiDx11Hooks([MhHook; 2]);
+pub struct ImguiDx11Hooks(Vec<MhHook>);
 
 impl ImguiDx11Hooks {
     /// Construct a set of [`MhHook`]s that will render UI via the
@@ -211,6 +265,9 @@ impl ImguiDx11Hooks {
     /// The following functions are hooked:
     /// - `IDXGISwapChain::Present`
     /// - `IDXGISwapChain::ResizeBuffers`
+    /// - `IDXGISwapChain1::Present1` (when the DXGI runtime is 1.2+,
+    ///   which is universal on Windows 7 SP1+; required for SDL3 D3D11
+    ///   games and any title that opts into dirty-rect presentation).
     ///
     /// # Safety
     ///
@@ -219,8 +276,11 @@ impl ImguiDx11Hooks {
     where
         T: ImguiRenderLoop + Send + Sync + 'static,
     {
-        let (dxgi_swap_chain_present_addr, dxgi_swap_chain_resize_buffers_addr) =
-            get_target_addrs();
+        let (
+            dxgi_swap_chain_present_addr,
+            dxgi_swap_chain_resize_buffers_addr,
+            dxgi_swap_chain1_present1_addr,
+        ) = get_target_addrs();
 
         trace!("IDXGISwapChain::Present = {:p}", dxgi_swap_chain_present_addr as *const c_void);
         let hook_present = MhHook::new(
@@ -239,6 +299,15 @@ impl ImguiDx11Hooks {
         )
         .expect("couldn't create IDXGISwapChain::ResizeBuffers hook");
 
+        // Present1 hook is conditional. Older DXGI runtimes (pre-1.2) lack
+        // IDXGISwapChain1 entirely; QueryInterface in get_target_addrs
+        // returns None in that case and we skip the hook.
+        let hook_present1 = dxgi_swap_chain1_present1_addr.map(|addr| {
+            trace!("IDXGISwapChain1::Present1 = {:p}", addr as *const c_void);
+            MhHook::new(addr as *mut _, dxgi_swap_chain1_present1_impl as *mut _)
+                .expect("couldn't create IDXGISwapChain1::Present1 hook")
+        });
+
         RENDER_LOOP.get_or_init(|| Box::new(t));
         TRAMPOLINES.get_or_init(|| Trampolines {
             dxgi_swap_chain_present: mem::transmute::<*mut c_void, DXGISwapChainPresentType>(
@@ -248,9 +317,16 @@ impl ImguiDx11Hooks {
                 *mut c_void,
                 DXGISwapChainResizeBuffersType,
             >(hook_resize_buffers.trampoline()),
+            dxgi_swap_chain1_present1: hook_present1.as_ref().map(|h| {
+                mem::transmute::<*mut c_void, DXGISwapChain1Present1Type>(h.trampoline())
+            }),
         });
 
-        Self([hook_present, hook_resize_buffers])
+        let mut hooks = vec![hook_present, hook_resize_buffers];
+        if let Some(h) = hook_present1 {
+            hooks.push(h);
+        }
+        Self(hooks)
     }
 }
 
