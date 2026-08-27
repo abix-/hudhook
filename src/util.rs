@@ -40,8 +40,15 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 ///
 /// # Example
 ///
-/// ```
-/// let swap_chain_desc = try_out_param(|sd| unsafe { self.swap_chain.GetDesc1(sd) })?;
+/// ```no_run
+/// use hudhook::util::try_out_param;
+/// use windows::Win32::Graphics::Direct3D11::{ID3D11ShaderReflection, D3D11_SHADER_DESC};
+///
+/// fn shader_desc(
+///     reflection: &ID3D11ShaderReflection,
+/// ) -> windows::core::Result<D3D11_SHADER_DESC> {
+///     try_out_param(|sd| unsafe { reflection.GetDesc(sd) })
+/// }
 /// ```
 pub fn try_out_param<T, F, E, O>(mut f: F) -> Result<T, E>
 where
@@ -49,10 +56,7 @@ where
     F: FnMut(&mut T) -> Result<O, E>,
 {
     let mut t: T = Default::default();
-    match f(&mut t) {
-        Ok(_) => Ok(t),
-        Err(e) => Err(e),
-    }
+    f(&mut t).map(|_| t)
 }
 
 /// Helper for fallible [`windows`] APIs that have an optional pointer
@@ -60,7 +64,7 @@ where
 ///
 /// # Example
 ///
-/// ```
+/// ```ignore
 /// let dev: ID3D12Device =
 ///     try_out_ptr(|v| unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, v) })
 ///         .expect("D3D12CreateDevice failed");
@@ -70,10 +74,7 @@ where
     F: FnMut(&mut Option<T>) -> Result<O, E>,
 {
     let mut t: Option<T> = None;
-    match f(&mut t) {
-        Ok(_) => Ok(t.unwrap()),
-        Err(e) => Err(e),
-    }
+    f(&mut t).map(|_| t.unwrap())
 }
 
 /// Helper for fallible [`windows`] APIs that have an optional pointer
@@ -81,7 +82,7 @@ where
 ///
 /// # Example
 ///
-/// ```
+/// ```ignore
 /// let blob: ID3DBlob = util::try_out_err_blob(|v, err_blob| {
 ///     D3D12SerializeRootSignature(
 ///         &root_signature_desc,
@@ -98,17 +99,14 @@ where
 {
     let mut t1: Option<T1> = None;
     let mut t2: Option<T2> = None;
-    match f(&mut t1, &mut t2) {
-        Ok(_) => Ok(t1.unwrap()),
-        Err(e) => Err((e, t2.unwrap())),
-    }
+    f(&mut t1, &mut t2).map(|_| t1.unwrap()).map_err(|e| (e, t2.unwrap()))
 }
 
 /// Helper for infallible APIs that have out-params, like OpenGL 3.
 ///
 /// # Example
 ///
-/// ```
+/// ```ignore
 /// let vertex_buffer = out_param(|x| unsafe { gl.GenBuffers(1, x) });
 /// ```
 pub fn out_param<T: Default, F>(f: F) -> T
