@@ -97,7 +97,7 @@ features = [
 
 [dev-dependencies]
 dotenv = "0.15.0"
-image = "0.24.8"
+image = "0.25.10"
 tracing-subscriber = "0.3"
 
 [build-dependencies]
